@@ -2082,6 +2082,15 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                                 (int) (l * kProfPer + (half == 0 ? 27 : 30)));
         };
         const bool q8_attn = gr_read_group(0, pending, inj2_, inj_);   // true: xq_ holds mixed's q8_1 (STRATA_QFUSE)
+#if defined(STRATA_HAVE_DFLASH2)
+        if (tap_on_ && !tap_block_ && (!batch_rec_ || tap_batch_) && l > 0 && (size_t) (l - 1) < tap_slot_.size() && tap_slot_[(size_t) (l - 1)] >= 0 &&
+            strata::kernels::df2_tap_mode_mix(N)) {
+            const int64_t nt = (int64_t) tap_layers_.size();
+            strata::kernels::df2_tap_mixed(mixed_ + (size_t) tb * N,
+                                           tap_dev_ + ((size_t) tb * nt + (size_t) tap_slot_[(size_t) (l - 1)]) * N,
+                                           nt * N, N, n, cs);
+        }
+#endif
         // --draft-tap block-input: the tensor this layer's attention reads, after the hyper-connection mix and per-stream norm (gr_read
         // above, into mixed_) and before any attention kernel - the Qwen4/RadixArk tap.  The default style taps the layer's completed output
         // in post() instead (df2_tap_gr); each style writes the layer's own tap slot only, so neither can overwrite the other.
@@ -3455,7 +3464,11 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
         // loop_cd_omega changes work without recapturing CUDA graphs (omega == 0.0f is an immediate bit-exact no-op).
         const bool cd_here = loop_on && stp.save_mprev_after && pass == loop_adapter().num_passes - 1;
         const bool tap_here = tap_on_ && !tap_block_ && (!batch_rec_ || tap_batch_) && l < (int64_t) tap_slot_.size() && tap_slot_[(size_t) l] >= 0 &&
-                              loop_tap_pass(stp, loop_adapter(), bypass_loaded_);
+                              loop_tap_pass(stp, loop_adapter(), bypass_loaded_)
+#if defined(STRATA_HAVE_DFLASH2)
+                              && !strata::kernels::df2_tap_mode_mix(N)
+#endif
+                              ;
         auto tap_materialized = [&] {   // the mean of the streams of rows already written (no pending FFN write)
             const int64_t nt = (int64_t) tap_layers_.size();
 #if defined(STRATA_HAVE_DFLASH2)

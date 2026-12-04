@@ -1242,6 +1242,178 @@ bool loop_adapter_load(const std::string& safetensors_path, int num_passes, floa
     return true;
 }
 
+
+static bool parse_peft_key(const std::string& key, int& layer_out, LoopTarget& target_out, bool& is_a_out) {
+    const size_t pos = key.find("layers.");
+    if (pos == std::string::npos) return false;
+    size_t p = pos + 7;
+    size_t dot = key.find('.', p);
+    if (dot == std::string::npos) return false;
+    try {
+        layer_out = std::stoi(key.substr(p, dot - p));
+    } catch (...) {
+        return false;
+    }
+    const std::string rest = key.substr(dot + 1);
+    std::string mod;
+    if (rest.size() > 14 && rest.compare(rest.size() - 14, 14, ".lora_A.weight") == 0) {
+        is_a_out = true;
+        mod = rest.substr(0, rest.size() - 14);
+    } else if (rest.size() > 14 && rest.compare(rest.size() - 14, 14, ".lora_B.weight") == 0) {
+        is_a_out = false;
+        mod = rest.substr(0, rest.size() - 14);
+    } else {
+        return false;
+    }
+    if (mod == "linear_attn.in_proj_qkv") target_out = LoopTarget::kGdnQkv;
+    else if (mod == "linear_attn.in_proj_z") target_out = LoopTarget::kGdnZ;
+    else if (mod == "linear_attn.in_proj_a") target_out = LoopTarget::kGdnA;
+    else if (mod == "linear_attn.in_proj_b") target_out = LoopTarget::kGdnB;
+    else if (mod == "linear_attn.out_proj") target_out = LoopTarget::kGdnOut;
+    else if (mod == "self_attn.q_proj") target_out = LoopTarget::kQsaQ;
+    else if (mod == "self_attn.k_proj") target_out = LoopTarget::kQsaK;
+    else if (mod == "self_attn.v_proj") target_out = LoopTarget::kQsaV;
+    else if (mod == "self_attn.o_proj") target_out = LoopTarget::kQsaO;
+    else if (mod == "mlp.gate") target_out = LoopTarget::kMoeGate;
+    else if (mod == "mlp.shared_expert.gate_proj") target_out = LoopTarget::kShGate;
+    else if (mod == "mlp.shared_expert.up_proj") target_out = LoopTarget::kShUp;
+    else if (mod == "mlp.shared_expert.down_proj") target_out = LoopTarget::kShDown;
+    else return false;
+    return true;
+}
+
+bool loop_adapter_load_peft(const std::string& path, float scale, int64_t n_layers, int64_t n_embd, int64_t hc,
+                            std::string& summary, std::string& err) {
+    std::string st_path = path;
+    std::string cfg_path;
+    if (st_path.size() >= 12 && st_path.compare(st_path.size() - 12, 12, ".safetensors") == 0) {
+        const size_t sl = st_path.find_last_of("/\\");
+        cfg_path = (sl == std::string::npos ? std::string() : st_path.substr(0, sl + 1)) + "adapter_config.json";
+    } else {
+        if (!st_path.empty() && st_path.back() != '/' && st_path.back() != '\\') st_path += "/";
+        cfg_path = st_path + "adapter_config.json";
+        st_path += "adapter_model.safetensors";
+    }
+
+    float cfg_alpha = -1.0f;
+    int cfg_r = 0;
+    {
+        std::ifstream cf(cfg_path, std::ios::binary);
+        if (cf) {
+            std::string js((std::istreambuf_iterator<char>(cf)), std::istreambuf_iterator<char>());
+            JsonVal root;
+            JsonParser jp{js.data(), js.data() + js.size()};
+            if (jp.parse_val(root) && root.type == JsonVal::kObj) {
+                auto ia = root.obj.find("lora_alpha");
+                if (ia != root.obj.end() && ia->second.type == JsonVal::kNum) cfg_alpha = (float) ia->second.num;
+                auto ir = root.obj.find("r");
+                if (ir != root.obj.end() && ir->second.type == JsonVal::kNum) cfg_r = (int) ir->second.num;
+            }
+        }
+    }
+
+    std::map<std::string, HostTensor> tensors;
+    if (!load_safetensors_cpu(st_path, tensors, err)) return false;
+
+    const int dev = current_dev();
+    LoopAdapterStore& st = g_stores[dev];
+    st.reset();
+    st.device = dev;
+    if (cublasCreate(&st.blas) != CUBLAS_STATUS_SUCCESS) {
+        err = "peft_lora: cublasCreate failed";
+        return false;
+    }
+
+    st.coda_loras.assign((size_t) n_layers * (size_t) LoopTarget::kCount, LoopLoraPair{});
+    std::map<std::pair<int, int>, std::pair<const HostTensor*, const HostTensor*>> pairs;
+    int skipped = 0;
+    for (const auto& kv : tensors) {
+        int l = -1;
+        LoopTarget tgt = LoopTarget::kCount;
+        bool is_a = false;
+        if (!parse_peft_key(kv.first, l, tgt, is_a) || l < 0 || l >= (int) n_layers) {
+            ++skipped;
+            continue;
+        }
+        auto& pr = pairs[{l, (int) tgt}];
+        if (is_a) pr.first = &kv.second;
+        else pr.second = &kv.second;
+    }
+
+    int hooks = 0;
+    int max_in = 0;
+    int max_r = 0;
+    for (const auto& kv : pairs) {
+        const int l = kv.first.first;
+        const int ti = kv.first.second;
+        const HostTensor* ta = kv.second.first;
+        const HostTensor* tb = kv.second.second;
+        if (!ta || !tb || ta->shape.size() != 2 || tb->shape.size() != 2) continue;
+        const int r = (int) ta->shape[0];
+        const int in_dim = (int) ta->shape[1];
+        const int out_dim = (int) tb->shape[0];
+        if ((int) tb->shape[1] != r || r <= 0 || r > kMaxRank) continue;
+
+        const float alpha = (cfg_alpha > 0.0f) ? cfg_alpha : (float) r;
+        const float eff = (alpha / (float) r) * scale;
+        std::vector<float> b_scaled = tb->data;
+        for (float& v : b_scaled) v *= eff;
+
+        LoopLoraPair lp;
+        lp.a = st.upload_f32(ta->data, err);
+        if (!lp.a) return false;
+        lp.b_eff = st.upload_f32(b_scaled, err);
+        if (!lp.b_eff) return false;
+        lp.in_dim = in_dim;
+        lp.out_dim = out_dim;
+        lp.rank = r;
+        st.coda_loras[(size_t) l * (size_t) LoopTarget::kCount + (size_t) ti] = lp;
+        ++hooks;
+        if (in_dim > max_in) max_in = in_dim;
+        if (r > max_r) max_r = r;
+    }
+
+    if (hooks == 0) {
+        st.reset();
+        err = "peft_lora: no supported LoRA hooks found in " + st_path;
+        return false;
+    }
+
+    st.d_lora_tmp = static_cast<float*>(st.alloc_dev((size_t) kChunkTok * (size_t) kMaxRank * sizeof(float), err));
+    st.d_sh_lora_tmp = static_cast<float*>(st.alloc_dev((size_t) kChunkTok * (size_t) kMaxRank * sizeof(float), err));
+    if (!st.d_lora_tmp || !st.d_sh_lora_tmp) return false;
+    st.max_f16_in_dim = max_in;
+    if (max_in > 0) {
+        st.d_f16_tmp = static_cast<float*>(st.alloc_dev((size_t) kChunkTok * (size_t) max_in * sizeof(float), err));
+        if (!st.d_f16_tmp) return false;
+    }
+    st.ready = true;
+
+    LoopAdapter cfg;
+    cfg.is_loaded = true;
+    cfg.peft_lora = true;
+    cfg.peft_scale = scale;
+    cfg.num_passes = 1;
+    cfg.core_start = 0;
+    cfg.core_end = 0;
+    cfg.coda_lora_layers = (int) n_layers;
+    cfg.n_layers = n_layers;
+    cfg.n_embd = n_embd;
+    cfg.hc = hc;
+    cfg.hc_dim = n_embd * hc;
+    cfg.lora_alpha = cfg_alpha > 0.0f ? cfg_alpha : (float) max_r;
+    cfg.total_lora_hooks = hooks;
+    cfg.mode = "peft_lora";
+    cfg.ckpt_path = st_path;
+    g_pub = cfg;
+
+    char buf[256];
+    std::snprintf(buf, sizeof buf, "PEFT LoRA hooks=%d r=%d alpha=%.1f scale=%.2f skipped=%d",
+                  hooks, max_r, cfg.lora_alpha, scale, skipped);
+    summary = buf;
+    return true;
+}
+
 bool loop_adapter_replicate(std::string& err) {
     if (!g_pub.loaded()) return true;
     const int dev = current_dev();
@@ -1290,7 +1462,7 @@ std::vector<LoopStep> build_loop_schedule(int64_t n_layers, int64_t qsa_interval
 
     const LoopAdapter& la = g_pub;
     std::vector<LoopStep> out;
-    if (!la.loaded() || bypass) {
+    if (!la.loaded() || bypass || la.peft_lora) {
         out.reserve((size_t) (layer_hi - layer_lo));
         for (int64_t l = layer_lo; l < layer_hi; ++l) {
             LoopStep s;

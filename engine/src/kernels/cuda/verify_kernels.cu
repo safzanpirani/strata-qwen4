@@ -29,6 +29,19 @@
 #include <vector>
 
 namespace strata::kernels {
+__device__ __forceinline__ unsigned strata_match_any_sync(unsigned mask, int32_t val) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 700
+    return __match_any_sync(mask, val);
+#else
+    unsigned m = 0u;
+#pragma unroll
+    for (int i = 0; i < 32; ++i) {
+        if (__shfl_sync(mask, val, i) == val) m |= (1u << i);
+    }
+    return m & mask;
+#endif
+}
+
 namespace {
 
 constexpr int S = 128;          // GDN state size
@@ -1756,7 +1769,7 @@ __global__ void __launch_bounds__(128) route_and_plan_256x8_m4_kernel(
     int32_t* start2 = pl + ptr_off + 4 * capx;
 
     const unsigned active = (n == 32) ? 0xffffffffu : ((1u << n) - 1u);
-    const unsigned match = __match_any_sync(0xffffffffu, eid) & active;
+    const unsigned match = strata_match_any_sync(0xffffffffu, eid) & active;
     const int first_j = (lane < n) ? (__ffs(match) - 1) : lane;
     const bool is_first = (lane < n) && (first_j == lane);
     const int rank_in_group = (lane < n) ? __popc(match & ((1u << lane) - 1u)) : 0;
@@ -1949,7 +1962,7 @@ __global__ void __launch_bounds__(32) resident_plan_warp_kernel(const int32_t* _
 
     // T == 2..4 (n <= 32): single-cycle Ampere __match_any_sync grouping, zero shared memory, zero barriers!
     const unsigned active = (n == 32) ? 0xffffffffu : ((1u << n) - 1u);
-    const unsigned match = __match_any_sync(0xffffffffu, eid) & active;
+    const unsigned match = strata_match_any_sync(0xffffffffu, eid) & active;
     const int first_j = (lane < n) ? (__ffs(match) - 1) : lane;
     const bool is_first = (lane < n) && (first_j == lane);
     const int rank_in_group = (lane < n) ? __popc(match & ((1u << lane) - 1u)) : 0;

@@ -1230,6 +1230,8 @@ struct Options {
 #ifdef STRATA_WITH_LOOP
     /// Looped Qwen3.8-Flash-Next recurrent core adapter (strata/kernels/loop_adapter.hpp). Opt-in.
     std::string loop_adapter;              ///< --loop-adapter FILE (.safetensors, optional sibling .json)
+    std::string peft_lora;                 ///< --lora DIR_OR_FILE[:SCALE] (single-pass PEFT LoRA adapter)
+    float peft_lora_scale = 1.0f;
     int loop_passes = 0;                   ///< --loop-passes N (default 2 when --loop-adapter is given)
     std::string loop_coda = "universal";   ///< --loop-coda universal|compact: the dual-coda file's coda LoRA set (compact for the Compact tier)
     float loop_cd_omega = 0.0f;            ///< --loop-cd-omega F (optional LoopCD-Hidden weight, default 0.0)
@@ -1419,6 +1421,7 @@ void usage() {
                  "  --cvec-dir per-layer|single:L  each layer's own direction (default) or layer L's everywhere (project)\n"
 #ifdef STRATA_WITH_LOOP
                  "  --loop-adapter FILE  Looped Qwen3.8-Flash-Next recurrent adapter (.safetensors + optional sibling .json)\n"
+                 "  --lora PATH[:SCALE]  single-pass PEFT LoRA adapter (dir with adapter_model.safetensors + adapter_config.json)\n"
                  "  --loop-passes N      recurrent core passes T when --loop-adapter is set (default 2; supports 2..8; 2..3 for the Qwen4 dual-coda file)\n"
                  "  --loop-coda SET      Qwen4-35B-A3B-Loop.safetensors only: universal (Ultra / Balanced / GGUF, default) or compact (the Compact tier)\n"
                  "  --loop-cd-omega F    optional ratio-preserving LoopCD-Hidden weight after final pass (default 0.0)\n"
@@ -4386,6 +4389,16 @@ int main(int argc, char** argv) {
         }
 #ifdef STRATA_WITH_LOOP
         else if (a == "--loop-adapter") o.loop_adapter = next("--loop-adapter");
+        else if (a == "--lora") {
+            std::string spec = next("--lora");
+            const size_t col = spec.rfind(':');
+            if (col != std::string::npos && col > 1) {
+                char* endp = nullptr;
+                float sc = std::strtof(spec.c_str() + col + 1, &endp);
+                if (endp && *endp == '\0') { o.peft_lora = spec.substr(0, col); o.peft_lora_scale = sc; }
+                else { o.peft_lora = spec; o.peft_lora_scale = 1.0f; }
+            } else { o.peft_lora = spec; o.peft_lora_scale = 1.0f; }
+        }
         else if (a == "--loop-passes") o.loop_passes = std::atoi(next("--loop-passes"));
         else if (a == "--loop-coda") o.loop_coda = next("--loop-coda");
         else if (a == "--loop-cd-omega") o.loop_cd_omega = std::strtof(next("--loop-cd-omega"), nullptr);
@@ -6109,6 +6122,14 @@ int main(int argc, char** argv) {
         }
         std::fprintf(stderr, "strata generate: loop adapter loaded (%s) from %s\n", loop_sum.c_str(),
                      o.loop_adapter.c_str());
+    } else if (!o.peft_lora.empty()) {
+        std::string lora_sum, lora_err;
+        if (!strata::kernels::loop_adapter_load_peft(o.peft_lora, o.peft_lora_scale, g.n_layers, g.n_embd, g.hc,
+                                                     lora_sum, lora_err)) {
+            std::fprintf(stderr, "strata generate: %s\n", lora_err.c_str());
+            return 2;
+        }
+        std::fprintf(stderr, "strata generate: %s from %s\n", lora_sum.c_str(), o.peft_lora.c_str());
     }
 #endif
     const int64_t mtp_drafter_mib =
@@ -11958,9 +11979,21 @@ int main(int argc, char** argv) {
         if (need == 0) { kvg.cells = strata::core::qsa_kv_elastic_cells(); return true; }
         quiesce();
         int64_t gave = 0, moved = 0;
+        int64_t need_from_cache = need;
+        {
+            size_t free_b = 0, tot_b = 0;
+            if (cudaMemGetInfo(&free_b, &tot_b) == cudaSuccess) {
+                const uint64_t G = strata::core::vmm_granularity();
+                const uint64_t guard = (uint64_t) std::max<int64_t>(o.vram_reserve_mib, 64) * 1048576ull + (192ull << 20);
+                if (free_b > guard && G > 0) {
+                    const int64_t avail_chunks = (int64_t) ((free_b - guard) / G);
+                    need_from_cache = std::max<int64_t>(0, need - avail_chunks);
+                }
+            }
+        }
         // the expert cache gives the K/V slots only when kvg_start found it able to (kvg.from_cache); otherwise the
         // K/V grows from new VRAM alone (grow_take below), as it does when the cache is at its floor
-        if (kvg.from_cache) {
+        if (kvg.from_cache && need_from_cache > 0) {
             strata::core::VmmRange& r = *xcache.vmm_range();
             const uint64_t G = strata::core::vmm_granularity();
             std::vector<int32_t> owner;   // slot -> residency index
@@ -11982,7 +12015,7 @@ int main(int argc, char** argv) {
                 for (int64_t c = c0; c < c1; ++c) k += r.mapped(c) ? 1 : 0;
                 return k;
             };
-            while ((int64_t) kvg.spare.size() + freeable() < need && kvg.lo > kvg.floor) {
+            while ((int64_t) kvg.spare.size() + freeable() < need_from_cache && kvg.lo > kvg.floor) {
                 if (owner.empty()) {
                     owner.assign((size_t) xcache.slots(), -1);
                     for (size_t i = 0; i < host_res.size(); ++i)

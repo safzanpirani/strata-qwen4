@@ -27,7 +27,7 @@ int main(int argc, char** argv) {
     int32_t hdr[4];
     if (std::fread(hdr, 4, 4, f) != 4) return 2;
     const int n_ctx = hdr[0], anchor = hdr[1], vp = hdr[2];
-    const int H = 2560, tapn = 5 * H;
+    const int H = hdr[3] > 0 ? hdr[3] : 2560, tapn = 5 * H;
     std::vector<float> taps((size_t) n_ctx * tapn), emb(2 * H), fn_ref(8 * H);
     std::vector<int32_t> dvocab(vp), tok_ref(7);
     std::vector<float> prob_ref(7);

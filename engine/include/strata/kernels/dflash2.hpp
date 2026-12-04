@@ -44,7 +44,8 @@ void df2_copy_rows(const float* in, float* out, const int32_t* pos, int slot_mod
 /// s + i - j < window (j in [max(0, s - window + 1), s - 1], slot j % ring_slots) and every block key.  `s` is read from *anchor_pos
 /// on the device.  Partials in `part` ([kDf2MaxChunks][8][32][130] floats) are combined and the 8 output rows (4096 wide) written planar-quantized to xq / xd.
 void df2_attention(const float* q, const float* kring, const float* vring, const float* kblk, const float* vblk, const int32_t* anchor_pos,
-                   int ring_slots, int window, float* part, void* xq, float* xd, void* stream, const int64_t* tag = nullptr, const int32_t* epoch = nullptr);
+                   int ring_slots, int window, float* part, void* xq, float* xd, void* stream, const int64_t* tag = nullptr, const int32_t* epoch = nullptr,
+                   int n_q_heads = kDf2Kv * kDf2Gqa, int n_kv_heads = kDf2Kv);
 
 /// The Q8 GEMM the drafter's matrices run on.  A weight matrix is TILED (see the layout note in dflash2.cu; df2_q8_tile makes it from GGUF Q8_0 blocks):
 /// the int8 plane at `w` (n_out * n_in bytes) then the fp16 scale plane.  Activations are planar (df2_quant_rows and the fused quantizers below):
@@ -111,5 +112,12 @@ void df2_tap_gr(const float* R, int64_t R_stride, const float* bo, int64_t bo_st
 
 /// out[r][:n_embd] = the mean of the hc streams of row r of R ([rows][hc][n_embd]) written to out + r * out_stride (a tap slot).
 void df2_tap_rows(const float* R, float* out, int64_t out_stride, int64_t n_embd, int hc, int rows, void* stream);
+
+/// Copy `rows` contiguous mixed HC input rows [rows][n_embd] (block_input) into strided tap_dev [rows][out_stride].
+void df2_tap_mixed(const float* src, float* out, int64_t out_stride, int64_t n_embd, int rows, void* stream);
+
+/// True when DFlash2 taps should capture pre-attention block_input (mixed HC input) instead of post-FFN streams_mean.
+/// Defaults to true for Qwen4-35B-A3B (n_embd == 2048), false for Flash-Next (n_embd == 2560); override via STRATA_DF2_TAP_MODE=mix|streams_mean.
+bool df2_tap_mode_mix(int64_t n_embd);
 
 }  // namespace strata::kernels
