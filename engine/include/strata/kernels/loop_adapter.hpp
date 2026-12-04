@@ -90,9 +90,11 @@ struct LoopAdapter {
     std::string coda_sel = "universal";  ///< "universal" | "compact" (coda_lora.<sel>.*)
     std::vector<float> coda_cd;    ///< meta.cd_omega, one per coda layer (host copy)
 
-    bool loaded() const { return is_loaded && num_passes >= 2; }
+    bool peft_lora = false;        ///< true: single-pass (--lora) PEFT adapter in coda_loras[0..n_layers)
+    float peft_scale = 1.0f;
+    bool loaded() const { return is_loaded && (num_passes >= 2 || peft_lora); }
     int core_len() const { return core_end - core_start; }
-    int extra_passes() const { return loaded() ? (num_passes - 1) : 0; }
+    int extra_passes() const { return (is_loaded && num_passes >= 2) ? (num_passes - 1) : 0; }
 
     /// Lookup pre-folded LoRA for `(pass, physical_layer, target)`. Returns null if absent.
     const LoopLoraPair* lora(int pass, int64_t layer, LoopTarget target) const;
@@ -126,6 +128,11 @@ bool loop_adapter_load(const std::string& safetensors_path, int num_passes, floa
 /// strata_dual_coda_loop_v1 files only: which coda LoRA set to use ("universal" for Ultra / Balanced / GGUF quants,
 /// "compact" for the Compact tier). Call before loop_adapter_load. Default "universal".
 void loop_adapter_set_coda(const std::string& sel);
+
+/// Load a standard single-pass PEFT LoRA adapter (directory with adapter_model.safetensors + adapter_config.json,
+/// or a .safetensors path). Applies LoRAs on pass 0 across layers 0..n_layers-1 with zero extra loop passes.
+bool loop_adapter_load_peft(const std::string& path, float scale, int64_t n_layers, int64_t n_embd, int64_t hc,
+                            std::string& summary, std::string& err);
 
 /// loop_lora_add for the dual-coda hooks (kAttn / kMlp): on a coda layer the LoRA delta of row t is scaled by
 /// `flag[t] > 0.5 ? cd_omega[layer - core_end] : 1` (flag = the after-</think> per-token vector, device, [n_tok]).
