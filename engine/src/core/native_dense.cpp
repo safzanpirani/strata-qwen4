@@ -439,7 +439,7 @@ bool NativeDense::load(const std::vector<std::string>& shards, WeightTable& tabl
                 if (!eligible(tensor, include_ple_key) || outside(tensor.name)) continue;
                 if (!in_range(tensor.name) && tensor.name.find("ple") == std::string::npos) continue;
                 if (!seen.insert(tensor.name).second) {
-                    err = "native dense: duplicate tensor " + tensor.name; return false;
+                    continue; // single-file GGUF passed as --ple-gguf repeats trunk tensors already loaded from --native
                 }
                 auto found = table.table_.find(tensor.name);
                 if (found == table.table_.end()) {
