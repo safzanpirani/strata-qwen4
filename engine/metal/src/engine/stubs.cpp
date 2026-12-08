@@ -204,6 +204,7 @@ namespace strata::kernels { bool fused_gr_read_multi(const FusedGrArgs * p0, int
 namespace strata::kernels { bool fused_gr_supported(int64_t p0, int64_t p1, int64_t p2) { strata::metal_engine::missing("strata::kernels::fused_gr_supported"); return {}; } }
 namespace strata::kernels { void fwht256_cuda(const float * p0, float * p1, int64_t p2, void * p3) { strata::metal_engine::missing("strata::kernels::fwht256_cuda"); } }
 namespace strata::kernels { void gdn_ab_multi(const float * p0, const uint16_t * p1, const uint16_t * p2, const float * p3, const float * p4, float * p5, float * p6, int p7, int p8, int p9, void * p10) { strata::metal_engine::missing("strata::kernels::gdn_ab_multi"); } }
+namespace strata::kernels { void gdn_ab_raw_multi(const float * p0, const uint16_t * p1, const uint16_t * p2, float * p3, float * p4, int p5, int p6, int p7, void * p8) { strata::metal_engine::missing("strata::kernels::gdn_ab_raw_multi"); } }
 namespace strata::kernels { void gdn_beta_gate(float * p0, int64_t p1, void * p2) { strata::metal_engine::missing("strata::kernels::gdn_beta_gate"); } }
 namespace strata::kernels { void gdn_conv_commit(float * p0, const float * p1, int p2, const int32_t * p3, void * p4) { strata::metal_engine::missing("strata::kernels::gdn_conv_commit"); } }
 namespace strata::kernels { void gdn_conv_l2_multi(const float * p0, const float * p1, const float * p2, float * p3, int p4, int p5, float p6, int p7, void * p8, int p9, bool p10) { strata::metal_engine::missing("strata::kernels::gdn_conv_l2_multi"); } }

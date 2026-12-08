@@ -38,3 +38,20 @@ cmake --build build-q4 --target strata -j
   --mtp-draft-vocab /path/to/draft_vocab.bin --spec 8 --draft-cap 8 --draft-conf 0.45 \
   --lora /path/to/heretic-lora
 ```
+
+## PEFT `--lora` fix (2026-12-08)
+
+Single-pass PEFT `--lora` adapters loaded with `num_passes = 1` were bypassed in `--serve` mode and used the wrong output stride on `kGdnQkv` in prefill.
+
+Root causes:
+
+- `Prefill::set_loop_request` (`engine/src/prefill/prefill.cpp`) and `Verifier::set_loop_request` (`engine/src/core/verify.cpp`) treated `la.loaded() && passes == 1` as a loop bypass. Because `--serve` calls `set_loop_request` with `req_loop_passes = 1` on every request for single-pass PEFT adapters, all LoRA hooks were skipped in both prefill and decode/verify.
+- In `Prefill::run_impl` (`engine/src/prefill/prefill.cpp`), a local chunk-size variable `C` shadowed the file-scope `ssm_conv_channels` constant (`8192`). Passing `(int) C` as `y_ld` to `loop_lora_add` for `kGdnQkv` caused cuBLAS `SGEMM` parameter-13 errors when `C < 8192` and wrong output strides when `C >= 8192` or on the custom kernel path (`T < 8`).
+
+Fixes:
+
+- Exempt `la.peft_lora` from the `passes == 1` loop bypass in `Prefill::set_loop_request` and `Verifier::set_loop_request`.
+- Pass `(int) g.ssm_conv_channels` as `y_ld` for `kGdnQkv` in `Prefill::run_impl`.
+- Keep batched GDN/QSA commit active for single-pass `peft_lora` in `Verifier::capture_commit`, decline `Prefill::run_multi` when an adapter is loaded (since `lm_run` has no LoRA hooks), and skip allocating unused multi-pass residual and LoopCD scratch buffers for `peft_lora`.
+- Give `LoopAdapterStore` a dedicated `sh_blas` cuBLAS handle for the concurrent shared-expert stream (`sh_cs_`) and support `peft_lora` in `loop_adapter_replicate` for multi-GPU layer splits.
+- Add `gdn_ab_raw_multi` (matching `gdn_ab_multi` FMA and reduction order) and use `__expf` in `gdn_ab_epilogue_kernel` so `--lora PATH:0.0` is bit-identical to running without `--lora`.

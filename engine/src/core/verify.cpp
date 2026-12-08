@@ -1134,7 +1134,7 @@ bool Verifier::init(const WeightTable& wt, const ModelGeometry& g, SessionState&
               mapped(64, (void**) &h_mk_stall_, (void**) &m_mk_stall_) &&
               mapped(T * K * N * 4, (void**) &h_ymiss_, (void**) &m_ymiss_);
 #ifdef STRATA_WITH_LOOP
-    if (ok && strata::kernels::loop_adapter().loaded()) {
+    if (ok && strata::kernels::loop_adapter().loaded() && !strata::kernels::loop_adapter().peft_lora) {
         const size_t cd_cap = ((size_t) T + 3u) & ~3u;   // copy_from_mapped copies multiples of 4 floats
         ok = mapped(cd_cap * 4, (void**) &h_cd_omega_, (void**) &m_cd_omega_);
         if (ok && h_cd_omega_ != nullptr) std::memset(h_cd_omega_, 0, cd_cap * 4);
@@ -1288,12 +1288,14 @@ bool Verifier::init(const WeightTable& wt, const ModelGeometry& g, SessionState&
         ple_ = b.take<float>(T * N); emb_ = b.take<float>(T * N); R_ = b.take<float>(T * HC * N);
 #ifdef STRATA_WITH_LOOP
         if (strata::kernels::loop_adapter().loaded()) {
-            R_anchor_ = b.take<float>(T * HC * N);
-            R_mprev_ = b.take<float>(T * HC * N);
-            R_m0_ = b.take<float>(T * HC * N);
+            if (!strata::kernels::loop_adapter().peft_lora) {
+                R_anchor_ = b.take<float>(T * HC * N);
+                R_mprev_ = b.take<float>(T * HC * N);
+                R_m0_ = b.take<float>(T * HC * N);
+                cd_omega_ = b.take<float>(((uint64_t) T + 3ull) & ~3ull);
+            }
             ab_alpha_ = b.take<float>(T * HV);
             ab_beta_ = b.take<float>(T * HV);
-            cd_omega_ = b.take<float>(((uint64_t) T + 3ull) & ~3ull);
         }
 #endif
         mixed_ = b.take<float>(T * N); bo_ = b.take<float>(T * N);
@@ -1634,7 +1636,7 @@ void Verifier::select_loop_bypass(bool bypass) {
 
 bool Verifier::set_loop_request(int passes, float cd_omega, bool cd_thinking, bool in_thinking, std::string& err) {
     const auto& la = strata::kernels::loop_adapter();
-    const bool want_bypass = la.loaded() && passes == 1;
+    const bool want_bypass = la.loaded() && !la.peft_lora && passes == 1;
     if (want_bypass != bypass_loaded_) {
         if (!wait_commit(err)) return false;
         select_loop_bypass(want_bypass);
@@ -2285,8 +2287,8 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                 } else {
 #ifdef STRATA_WITH_LOOP
                 if (has_ab_l) {
-                    bf16_gemv_fp32_mmvf_multi(xm, N, (const uint16_t*) wa->data, ab_alpha_ + (size_t) tb * HV, HV, N, HV, n, cs);
-                    bf16_gemv_fp32_mmvf_multi(xm, N, (const uint16_t*) wb->data, ab_beta_ + (size_t) tb * HV, HV, N, HV, n, cs);
+                    gdn_ab_raw_multi(xm, (const uint16_t*) wa->data, (const uint16_t*) wb->data,
+                                     ab_alpha_ + (size_t) tb * HV, ab_beta_ + (size_t) tb * HV, (int) N, (int) HV, n, cs);
                     loop_lora_add(xm, (int) N, ab_alpha_ + (size_t) tb * HV, (int) HV, pass, l, LoopTarget::kGdnA, n, cs);
                     loop_lora_add(xm, (int) N, ab_beta_ + (size_t) tb * HV, (int) HV, pass, l, LoopTarget::kGdnB, n, cs);
                     loop_gdn_ab_epilogue(ab_alpha_ + (size_t) tb * HV, ab_beta_ + (size_t) tb * HV,
@@ -4023,7 +4025,7 @@ bool Verifier::capture_commit(std::string& err) {
         static const bool commit_batch = [] { const char* e = std::getenv("STRATA_COMMIT_BATCH"); return !e || e[0] != '0'; }();
 #endif
 #ifdef STRATA_WITH_LOOP
-        const bool commit_loop_on = loop_adapter().loaded() && !bypass_loaded_;
+        const bool commit_loop_on = loop_adapter().loaded() && !loop_adapter().peft_lora && !bypass_loaded_;
         const bool commit_batch_eff = commit_batch && !commit_loop_on;
 #endif
         bool gdn_batched = false;

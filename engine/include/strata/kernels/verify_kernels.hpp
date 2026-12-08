@@ -45,6 +45,10 @@ void gdn_conv_ab_multi(const float* history, const float* qkv, const float* conv
                        int h_v, void* stream);
 void gdn_ab_multi(const float* x, const uint16_t* w_alpha, const uint16_t* w_beta, const float* dt, const float* ssm_a,
                   float* gate, float* beta, int n_embd, int h_v, int n_tok, void* stream);
+/// Raw pre-epilogue alpha/beta projections for T columns of x (T, n_embd) -> alpha (T, h_v), beta (T, h_v).
+/// Uses the exact same FMA/reduction order as gdn_ab_multi so LoRA at scale 0 + loop_gdn_ab_epilogue is bit-identical.
+void gdn_ab_raw_multi(const float* x, const uint16_t* w_alpha, const uint16_t* w_beta,
+                      float* alpha, float* beta, int n_embd, int h_v, int n_tok, void* stream);
 /// The recurrence + output norm for T tokens (h = (T, conv_channels) as q|k|v, gate/beta (T, h_v), z/y
 /// (T, value_dim)).  With `n_keep == nullptr` the state is read and NOT written (verify); otherwise the first
 /// *n_keep tokens are run and the state is written (commit; `y` may be scratch).  Bitwise `fused_gdn_step_norm`.

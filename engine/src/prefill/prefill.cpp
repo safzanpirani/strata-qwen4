@@ -2815,7 +2815,7 @@ bool Prefill::carve(size_t T, void* alloc) {
     bool ok = true;
     m.emb = o.take<float>(T * N, ok); m.R = o.take<float>(T * D, ok);
 #ifdef STRATA_WITH_LOOP
-    if (strata::kernels::loop_adapter().loaded()) {
+    if (strata::kernels::loop_adapter().loaded() && !strata::kernels::loop_adapter().peft_lora) {
         m.R_anchor = o.take<float>(T * D, ok);
         m.R_mprev = o.take<float>(T * D, ok);
         m.R_m0 = o.take<float>(T * D, ok);
@@ -3795,14 +3795,14 @@ uint64_t Prefill::bytes_needed_impl(const core::ModelGeometry& g, const core::Se
     if (ring_bytes_on()) {
         f(T * N); f(T * D);
 #ifdef STRATA_WITH_LOOP
-        if (strata::kernels::loop_adapter().loaded()) { f(T * D); f(T * D); f(T * D); f(T); }
+        if (strata::kernels::loop_adapter().loaded() && !strata::kernels::loop_adapter().peft_lora) { f(T * D); f(T * D); f(T * D); f(T); }
 #endif
         if (gr_unfused()) f(T * D);
         f(T * HC);
     } else {   // STRATA_RING_BYTES=0: 0.1.39's count
 #ifdef STRATA_WITH_LOOP
         f(T * N); f(T * D);
-        if (strata::kernels::loop_adapter().loaded()) { f(T * D); f(T * D); f(T * D); f(T); }
+        if (strata::kernels::loop_adapter().loaded() && !strata::kernels::loop_adapter().peft_lora) { f(T * D); f(T * D); f(T * D); f(T); }
         f(T * D);
 #else
         f(T * N); f(T * D); f(T * D);
@@ -5401,7 +5401,7 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                     float* conv = state + (uint64_t) g.ssm_state_size * g.ssm_v_heads * g.ssm_state_size;
                     if (!native_proj(m.gemm, wqkv, m.mixed_h, m.qkv, T, v.name("attn_qkv.weight"), err)) return false;
 #ifdef STRATA_WITH_LOOP
-                    if (loop_on) strata::kernels::loop_lora_add(m.mixed, (int) N, m.qkv, (int) C, pass, l, strata::kernels::LoopTarget::kGdnQkv, (int) T, m.cs);
+                    if (loop_on) strata::kernels::loop_lora_add(m.mixed, (int) N, m.qkv, (int) g.ssm_conv_channels, pass, l, strata::kernels::LoopTarget::kGdnQkv, (int) T, m.cs);
 #endif
                     // KVA: the gate projection feeds only the output normalization, which a state-only layer skips
                     // (STRATA_KVA_GDN_NORM=1 keeps the full recurrence as the A/B control for the state-only one)
@@ -8813,6 +8813,7 @@ bool Prefill::run_multi(const std::vector<Seg>& segs, std::string& err) {
     if (hand_in_ != nullptr || !impl_) { err = "prefill: multi-prompt read declined (chunk hand-off in use)"; return false; }
 #ifdef STRATA_WITH_LOOP
     if (cyc_ != nullptr) { err = "prefill: multi-prompt read declined (a cyclic layer split)"; return false; }
+    if (strata::kernels::loop_adapter().loaded()) { err = "prefill: multi-prompt read declined (loop/LoRA adapter loaded)"; return false; }
 #endif
     if (!tap_layers_.empty()) { err = "prefill: multi-prompt read declined (the DFlash2 prompt taps are for one prompt)"; return false; }
     for (Prefill* q = this; q != nullptr; q = q->next_) q->lm_force_ = true;
@@ -10012,7 +10013,7 @@ void Prefill::set_cyclic(const std::vector<Prefill*>& paths, const std::vector<i
 
 void Prefill::set_loop_request(int passes, float cd_omega, bool cd_thinking, bool in_thinking) {
     const auto& la = strata::kernels::loop_adapter();
-    const bool bypass = la.loaded() && passes == 1;
+    const bool bypass = la.loaded() && !la.peft_lora && passes == 1;
     auto apply = [&](Prefill* p) {
         if (p == nullptr) return;
         p->loop_req_set_ = true;

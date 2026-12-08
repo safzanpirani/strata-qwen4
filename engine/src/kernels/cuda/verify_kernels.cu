@@ -110,7 +110,7 @@ __global__ void gdn_conv_commit_kernel(float* __restrict__ hist, const float* __
     hist[c * 3 + 2] = seq[2];
 }
 
-template <int MAX_T = kVerifyNarrowT, bool EXACT_T = false>
+template <int MAX_T = kVerifyNarrowT, bool EXACT_T = false, bool RAW = false>
 __device__ __forceinline__ void gdn_ab_body(const int bx, const float* __restrict__ x, const uint16_t* __restrict__ wa,
                                                           const uint16_t* __restrict__ wb,
                                                           const float* __restrict__ dt,
@@ -204,7 +204,10 @@ __device__ __forceinline__ void gdn_ab_body(const int bx, const float* __restric
 #pragma unroll
         for (int o = 16; o > 0; o >>= 1) a += __shfl_xor_sync(0xffffffffu, a, o);
         if (lane != 0) continue;
-        if (is_beta) {
+        if constexpr (RAW) {
+            if (is_beta) beta[(size_t) t * h_v + r] = a;
+            else gate[(size_t) t * h_v + r] = a;
+        } else if (is_beta) {
             beta[(size_t) t * h_v + r] = 1.0f / (1.0f + __expf(-a));
         } else {
             const float v = a + dt[r];
@@ -214,13 +217,13 @@ __device__ __forceinline__ void gdn_ab_body(const int bx, const float* __restric
     }
 }
 
-template <int MAX_T = kVerifyNarrowT, bool EXACT_T = false>
+template <int MAX_T = kVerifyNarrowT, bool EXACT_T = false, bool RAW = false>
 __global__ void __launch_bounds__(64) gdn_ab_multi_kernel(const float* __restrict__ x, const uint16_t* __restrict__ wa,
                                                           const uint16_t* __restrict__ wb,
                                                           const float* __restrict__ dt,
                                                           const float* __restrict__ ssm_a, float* __restrict__ gate,
                                                           float* __restrict__ beta, int n, int h_v, int T, int fast) {
-    gdn_ab_body<MAX_T, EXACT_T>(blockIdx.x, x, wa, wb, dt, ssm_a, gate, beta, n, h_v, T, fast);
+    gdn_ab_body<MAX_T, EXACT_T, RAW>(blockIdx.x, x, wa, wb, dt, ssm_a, gate, beta, n, h_v, T, fast);
 }
 
 // 143-amdk (STRATA_FUSE_CONVAB): the conv + L2 norm and the a/b projections in ONE launch.  They read different inputs (the qkv
@@ -1332,6 +1335,27 @@ void gdn_ab_multi(const float* x, const uint16_t* w_alpha, const uint16_t* w_bet
         default: gdn_ab_multi_kernel<kVerifyMaxT, false><<<blocks, 64, 0, st>>>(x, w_alpha, w_beta, dt, ssm_a, gate, beta, n_embd, h_v, n_tok, gdn_ab_fast()); break;
     }
     check("gdn_ab_multi");
+}
+
+void gdn_ab_raw_multi(const float* x, const uint16_t* w_alpha, const uint16_t* w_beta,
+                      float* alpha, float* beta, int n_embd, int h_v, int n_tok, void* stream) {
+    if (n_embd % 8 != 0 || n_tok < 1 || n_tok > kVerifyMaxT) {
+        std::fprintf(stderr, "gdn_ab_raw_multi: invalid arguments\n");
+        std::exit(1);
+    }
+    const unsigned blocks = (unsigned) ((2 * h_v + 1) / 2);
+    cudaStream_t st = (cudaStream_t) stream;
+    switch (n_tok) {
+        case 1: gdn_ab_multi_kernel<1, true, true><<<blocks, 64, 0, st>>>(x, w_alpha, w_beta, nullptr, nullptr, alpha, beta, n_embd, h_v, n_tok, gdn_ab_fast()); break;
+        case 2: gdn_ab_multi_kernel<2, true, true><<<blocks, 64, 0, st>>>(x, w_alpha, w_beta, nullptr, nullptr, alpha, beta, n_embd, h_v, n_tok, gdn_ab_fast()); break;
+        case 3: gdn_ab_multi_kernel<3, true, true><<<blocks, 64, 0, st>>>(x, w_alpha, w_beta, nullptr, nullptr, alpha, beta, n_embd, h_v, n_tok, gdn_ab_fast()); break;
+        case 4: gdn_ab_multi_kernel<4, true, true><<<blocks, 64, 0, st>>>(x, w_alpha, w_beta, nullptr, nullptr, alpha, beta, n_embd, h_v, n_tok, gdn_ab_fast()); break;
+        case 5: gdn_ab_multi_kernel<5, true, true><<<blocks, 64, 0, st>>>(x, w_alpha, w_beta, nullptr, nullptr, alpha, beta, n_embd, h_v, n_tok, gdn_ab_fast()); break;
+        case 6: gdn_ab_multi_kernel<6, true, true><<<blocks, 64, 0, st>>>(x, w_alpha, w_beta, nullptr, nullptr, alpha, beta, n_embd, h_v, n_tok, gdn_ab_fast()); break;
+        case 7: case 8: gdn_ab_multi_kernel<kVerifyNarrowT, false, true><<<blocks, 64, 0, st>>>(x, w_alpha, w_beta, nullptr, nullptr, alpha, beta, n_embd, h_v, n_tok, gdn_ab_fast()); break;
+        default: gdn_ab_multi_kernel<kVerifyMaxT, false, true><<<blocks, 64, 0, st>>>(x, w_alpha, w_beta, nullptr, nullptr, alpha, beta, n_embd, h_v, n_tok, gdn_ab_fast()); break;
+    }
+    check("gdn_ab_raw_multi");
 }
 
 void gdn_step_norm_groups(const GdnGroups& groups, const float* h, int conv_channels, const float* gate, const float* beta,
