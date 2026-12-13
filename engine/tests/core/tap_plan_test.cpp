@@ -26,6 +26,11 @@ int main() {
     const std::vector<int> qwen4 = ids({19, 23, 27, 31, 35});
     const std::vector<int> flash = ids({5, 15, 25, 35, 45});
     tp::Style out = tp::Style::BlockInput, in = tp::Style::BlockInput;
+    check(tp::stage_layers(qwen4, tp::default_style(2048, nullptr), 0, 40, 40) == ids({20, 24, 28, 32, 36}),
+          "RadixArk uses the next layer's input without --draft-tap");
+    check(tp::default_style(2560, nullptr) == tp::Style::Output, "Flash-Next keeps output taps");
+    check(tp::default_style(2048, "streams_mean") == tp::Style::Output &&
+          tp::default_style(2560, "mix") == tp::Style::BlockInput, "STRATA_DF2_TAP_MODE overrides the geometry");
 
     check(tp::parse_style("output", &out) && out == tp::Style::Output, "--draft-tap output");
     check(tp::parse_style("block-input", &in) && in == tp::Style::BlockInput, "--draft-tap block-input");

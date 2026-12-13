@@ -1225,9 +1225,10 @@ struct Options {
     /// of the MTP layer, which is not loaded (--draft-fallback mtp loads it too, as the fallback).  Needs --mtp DIR (its draft_vocab.bin), --spec, --draft-model and a native pack; DFlash2 that cannot start is an error unless the fallback is mtp.
     std::string draft, draft_model;
     /// --draft-tap output|block-input (with --draft dflash2; CUDA / HIP): which tensor of each target layer the pack reads (core/tap_plan.hpp).
-    /// output (the default) is the layer's completed output, the mean of the hc streams - every pinned pack (incoai/Flash-Next).  block-input is the
+    /// output is the layer's completed output, the mean of the hc streams (Flash-Next). block-input is the
     /// NEXT layer's input, after its hyper-connection mix and per-stream norm and before attention - the RadixArk/Qwen4-DFlash2 and SGLang taps.
-    bool draft_tap_block = false;
+    bool draft_tap_block = strata::core::tap_plan::default_style(strata::core::kCompiledGeometry.n_embd,
+        std::getenv("STRATA_DF2_TAP_MODE")) == strata::core::tap_plan::Style::BlockInput;
     /// --draft-fallback mtp|none (with --draft dflash2): none = the MTP layer is NOT loaded, DFlash2 is the only drafter (the draft vocabulary still comes
     /// from <mtp>/draft_vocab.bin).  A DFlash2 that cannot start then ends the start with an error: nothing drafts instead.  A per-run choice, not a per-round one.
     /// Unset: `--draft dflash2` means none (the owner's order: the DFlash2 and the MTP layer are never loaded together unless asked); `--draft auto` needs both.
@@ -1428,9 +1429,8 @@ void usage() {
 #endif
                  "  --draft mtp|dflash2  the draft source (default mtp); dflash2 needs --draft-model PACK (tools/dflash2_pack.py)\n"
                  "                       and loads no MTP layer (--draft-fallback mtp keeps it as the fallback) (opt-in, Flash-Next, CUDA / HIP)\n"
-                 "  --draft-tap output|block-input  which tensor of each target layer PACK reads (default output: the layer's completed output, the\n"
-                 "                       mean of the hc streams, every pinned pack; block-input: the next layer's input after its hyper-connection mix\n"
-                 "                       and per-stream norm, before attention - the RadixArk/Qwen4-DFlash2 tap) (CUDA / HIP)\n"
+                 "  --draft-tap output|block-input  read the layer's completed output (Flash-Next default) or the next layer's input\n"
+                 "                       after its hyper-connection mix and norm (Qwen4 default)\n"
                  "  --draft-fallback mtp|none  with --draft dflash2 (default none): none = the MTP layer is not loaded at all, DFlash2 is the only drafter and a DFlash2 that cannot start is an error;\n"
                  "                       mtp = load both, the MTP drafts if DFlash2 cannot start (--draft auto always loads both)\n"
                  "                       (the MTP layer's ~0.9 GiB of VRAM goes to the expert cache; --mtp DIR is still needed for DIR/draft_vocab.bin)\n"
@@ -4382,8 +4382,9 @@ int main(int argc, char** argv) {
         else if (a == "--draft-model") o.draft_model = next("--draft-model");
         else if (a == "--draft-tap") {
             const std::string v = next("--draft-tap");
-            if (v == "block-input" || v == "block_input" || v == "block") o.draft_tap_block = true;
-            else if (v != "output") {
+            if (v == "output") o.draft_tap_block = false;
+            else if (v == "block-input" || v == "block_input" || v == "block") o.draft_tap_block = true;
+            else {
                 std::fprintf(stderr, "strata generate: --draft-tap takes output or block-input\n");
                 return 2;
             }
@@ -12649,18 +12650,16 @@ int main(int argc, char** argv) {
                 return u * 1048576.0f - (float) rank[(size_t) i];
             };
             const auto& lay = strata::kernels::cpu::expert_layout();
-#if defined(STRATA_HAVE_Q4S)
             int64_t need_from_cache = need;
-            if (lay.sk) {
-                size_t free_b = 0, total_b = 0;
-                if (cudaMemGetInfo(&free_b, &total_b) == cudaSuccess) {
-                    const uint64_t keep_b = std::max<uint64_t>((uint64_t) std::max<int64_t>(0, o.vram_reserve_mib), 960ULL) * 1048576ULL + G;
-                    if (free_b > keep_b) {
-                        const int64_t fresh_avail = (int64_t) ((free_b - keep_b) / G);
-                        need_from_cache = std::max<int64_t>(0, need - fresh_avail);
-                    }
-                }
-            }
+#if defined(STRATA_Q4_OPT) || defined(STRATA_HAVE_Q4S)
+#if defined(STRATA_HAVE_Q4S)
+            const bool q4s = lay.sk;
+#else
+            constexpr bool q4s = false;
+#endif
+            size_t free_b = 0, total_b = 0;
+            if (cudaMemGetInfo(&free_b, &total_b) == cudaSuccess)
+                need_from_cache = strata::core::kv_grow_cache_need(need, free_b, G, o.vram_reserve_mib, q4s);
 #endif
             auto freeable = [&]() -> int64_t {   // mapped chunks wholly inside [lo, top): a chunk a live slot shares stays
                 const int64_t c0 = (int64_t) ((xcache.slot_offset(kvg.lo) + G - 1) / G);
@@ -12669,11 +12668,7 @@ int main(int argc, char** argv) {
                 for (int64_t c = c0; c < c1; ++c) k += r.mapped(c) ? 1 : 0;
                 return k;
             };
-#if defined(STRATA_HAVE_Q4S)
             while ((int64_t) kvg.spare.size() + freeable() < need_from_cache && kvg.lo > kvg.floor) {
-#else
-            while ((int64_t) kvg.spare.size() + freeable() < need && kvg.lo > kvg.floor) {
-#endif
                 if (owner.empty()) {
                     owner.assign((size_t) xcache.slots(), -1);
                     for (size_t i = 0; i < host_res.size(); ++i)
@@ -12760,11 +12755,7 @@ int main(int argc, char** argv) {
                      (long long) kvg.cells, (double) strata::core::qsa_kv_elastic_mapped_bytes() / 1073741824.0,
                      (long long) gave, (long long) moved, (long long) (kvg.lo + (xcache.slots() - kvg.top)),
                      (long long) xcache.slots(),
-#if defined(STRATA_HAVE_Q4S)
-                     fresh > 0 ? (!strata::kernels::cpu::expert_layout().sk || kvg.lo <= kvg.floor ? " - and new VRAM, the cache being at its floor" : " - from free VRAM") : "");
-#else
-                     fresh > 0 ? " - and new VRAM, the cache being at its floor" : "");
-#endif
+                     fresh > 0 ? (kvg.lo <= kvg.floor ? " - and new VRAM, the cache being at its floor" : " - from free VRAM") : "");
         if (!ok)
             std::fprintf(stderr, "strata: the K/V could not grow to %lld cells (%s)\n", (long long) target,
                          cudaGetErrorString(cudaGetLastError()));

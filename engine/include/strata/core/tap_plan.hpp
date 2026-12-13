@@ -4,8 +4,7 @@
 // There are two styles of tap (generate.cpp --draft-tap):
 //
 //   output       the layer's completed output - the residual after its FFN write, averaged over the hyper-connection streams
-//                (kernels::df2_tap_gr).  This is what every pinned pack was measured with (incoai/Qwen3.8-Flash-Next-DFlash2) and stays
-//                the default: a start with no --draft-tap reads exactly the bytes it read before.
+//                (kernels::df2_tap_gr). This remains the default for Flash-Next.
 //   block-input  the input of the NEXT layer - after that layer's hyper-connection mix and per-stream GemmaRMSNorm, immediately
 //                before attention (the tensor Qwen4's attention consumes; vLLM's aux_hidden_state_layers hook captures it at layer+1,
 //                shape [tokens, n_embd]).  The RadixArk Qwen4-35B-A3B-DFlash2 checkpoint and SGLang's DFLASH taps are trained on it.
@@ -17,11 +16,20 @@
 #pragma once
 
 #include <string>
+#include <string_view>
 #include <vector>
 
 namespace strata::core::tap_plan {
 
 enum class Style { Output, BlockInput };
+
+/// The Qwen4 RadixArk drafter reads block inputs. An explicit --draft-tap overrides this choice.
+inline Style default_style(int n_embd, const char* mode) {
+    const std::string_view s = mode ? mode : "";
+    if (s == "mix" || s == "block_input") return Style::BlockInput;
+    if (s == "streams_mean" || s == "mean") return Style::Output;
+    return n_embd == 2048 ? Style::BlockInput : Style::Output;
+}
 
 /// `--draft-tap`'s value.  "" is not a style: the caller keeps its default.  `block` is accepted as the short word for block-input.
 inline bool parse_style(const char* text, Style* out) {

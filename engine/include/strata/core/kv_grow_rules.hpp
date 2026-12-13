@@ -36,4 +36,13 @@ inline int64_t kv_grow_target(int64_t cells, int64_t step, int64_t max_context) 
     return std::min<int64_t>(max_context, (cells + step - 1) / step * step);
 }
 
+/// Qwen4: take whole chunks from free VRAM before evicting experts. Keep the Q4S and GGUF reserves distinct.
+inline int64_t kv_grow_cache_need(int64_t need, uint64_t free_bytes, uint64_t chunk, int reserve_mib, bool q4s) {
+    const uint64_t keep = q4s ? std::max(960, reserve_mib) * 1048576ULL + chunk
+                              : std::max(64, reserve_mib) * 1048576ULL + (192ULL << 20);
+    if (free_bytes <= keep) return need;
+    const int64_t available = (int64_t) ((free_bytes - keep) / chunk);
+    return std::max<int64_t>(0, need - available);
+}
+
 }  // namespace strata::core

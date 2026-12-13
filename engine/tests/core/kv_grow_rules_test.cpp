@@ -30,6 +30,13 @@ int main() {
     CHECK(kv_grow_start(true, true, true, false, 9000, 128).on);   // no expert source
     CHECK(!kv_grow_start(true, true, true, false, 9000, 128).from_cache);
     CHECK(kv_grow_start(true, true, true, true, 129, 128).from_cache);   // one slot above the floor
+    // Four 2 MiB chunks, with a 700 + 192 MiB GGUF reserve. A partial chunk cannot cover a slot.
+    constexpr uint64_t mib = 1ULL << 20;
+    CHECK(kv_grow_cache_need(4, 900 * mib, 2 * mib, 700, false) == 0);
+    CHECK(kv_grow_cache_need(4, 900 * mib - 1, 2 * mib, 700, false) == 1);
+    CHECK(kv_grow_cache_need(4, 256 * mib, 2 * mib, 0, false) == 4);
+    CHECK(kv_grow_cache_need(4, 900 * mib, 2 * mib, 700, true) == 4);
+    CHECK(kv_grow_cache_need(4, 970 * mib, 2 * mib, 700, true) == 0);
     // the grow target: whole steps, covering the request, at most the context (never a smaller context)
     CHECK(kv_grow_target(20256, 8192, 131072) == 24576);
     CHECK(kv_grow_target(16384, 8192, 131072) == 16384);

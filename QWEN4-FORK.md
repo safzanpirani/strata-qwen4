@@ -4,10 +4,10 @@ Fork of [Niko1221/Strata](https://github.com/Niko1221/Strata). Branch `qwen4-v02
 
 1. **Single-pass PEFT `--lora PATH[:SCALE]`:** loads standard Hugging Face PEFT LoRA adapters (`adapter_model.safetensors` + `adapter_config.json`) on pass 0 across all layers (`linear_attn.*`, `self_attn.*`, `mlp.gate`, `mlp.shared_expert.*`) using Strata's CUDA LoRA kernels with zero extra loop passes, plus a Pascal (`< sm_70`) `__shfl_sync` fallback for `__match_any_sync` in `verify_kernels.cu`.
 2. **SM86 INT8 Tensor Core shape gate:** `dense_i8_tc_min_t` defaults to 5, and for windows of at most 16 rows the INT8 TC dense GEMM runs only where it fills the 3090's waves (`n_out >= 4096`, or `n_out >= 2048` with `n_in <= 1024`). `STRATA_DENSE_I8_TC_SHAPE=0` turns the gate off; `STRATA_DENSE_I8_TC_MIN_T` overrides the threshold.
-3. **`STRATA_HC_BF16TC=1`:** native BF16 Tensor Core hyper-connection read on sm_80+. It stays off in the default counter-free `STRATA_QFUSE_HC_LOCAL` mode; set `STRATA_QFUSE_HC_LOCAL=0` with it.
+3. **Native BF16 hyper-connection read:** eligible sm_80+ builds use Tensor Cores by default for BF16 weights. `STRATA_HC_BF16TC=0` disables this path. Fused Q8 output requires a counter buffer.
 4. **Single-file `--ple-gguf`:** duplicate trunk tensors are skipped when the PLE file is the full single-file GGUF.
 
-The `v0.2.26` fork's DFlash2 `N=2048` block-input taps and zero-eviction elastic K/V are gone: upstream `0.2.29`/`0.2.30` ships both.
+Upstream handles the `N=2048` DFlash2 geometry. This fork defaults to `--draft-tap block-input` for RadixArk and uses free VRAM above the GGUF reserve before it evicts experts for elastic K/V.
 
 ## Measured numbers (`v0.2.26` fork, Unsloth `UD-IQ4_XS` + RadixArk DFlash2 Q4)
 
