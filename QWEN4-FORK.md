@@ -1,12 +1,15 @@
-# Strata (Qwen4-35B-A3B DFlash2 + PEFT LoRA fork)
+# Strata (Qwen4-35B-A3B single-3090 fork)
 
-Fork of [Niko1221/Strata](https://github.com/Niko1221/Strata) (`v0.2.26`) with three additions for single-GPU Qwen4-35B-A3B (`UD-IQ4_XS`):
+Fork of [Niko1221/Strata](https://github.com/Niko1221/Strata). Branch `qwen4-v0230` carries these patches on `v0.2.30`:
 
-1. **DFlash2 `N=2048` + `block_input` taps:** removes hardcoded `2560` / `80` strides in `dflash2.hpp`/`dflash2.cpp` and taps `mixed_` (`block_input`) at layers `20, 24, 28, 32, 36` to match `RadixArk/Qwen4-35B-A3B-Dflash2`, plus a Pascal (`< sm_70`) `__shfl_sync` fallback for `__match_any_sync` in `verify_kernels.cu`.
-2. **Zero-eviction elastic KV (`kvg_ensure`):** allocates elastic KV chunks from free VRAM before evicting resident experts.
-3. **Single-pass PEFT `--lora PATH[:SCALE]`:** loads standard Hugging Face PEFT LoRA adapters (`adapter_model.safetensors` + `adapter_config.json`) on pass 0 across all layers (`linear_attn.*`, `self_attn.*`, `mlp.gate`, `mlp.shared_expert.*`) using Strata's CUDA LoRA kernels with zero extra loop passes.
+1. **Single-pass PEFT `--lora PATH[:SCALE]`:** loads standard Hugging Face PEFT LoRA adapters (`adapter_model.safetensors` + `adapter_config.json`) on pass 0 across all layers (`linear_attn.*`, `self_attn.*`, `mlp.gate`, `mlp.shared_expert.*`) using Strata's CUDA LoRA kernels with zero extra loop passes, plus a Pascal (`< sm_70`) `__shfl_sync` fallback for `__match_any_sync` in `verify_kernels.cu`.
+2. **SM86 INT8 Tensor Core shape gate:** `dense_i8_tc_min_t` defaults to 5, and for windows of at most 16 rows the INT8 TC dense GEMM runs only where it fills the 3090's waves (`n_out >= 4096`, or `n_out >= 2048` with `n_in <= 1024`). `STRATA_DENSE_I8_TC_SHAPE=0` turns the gate off; `STRATA_DENSE_I8_TC_MIN_T` overrides the threshold.
+3. **`STRATA_HC_BF16TC=1`:** native BF16 Tensor Core hyper-connection read on sm_80+. It stays off in the default counter-free `STRATA_QFUSE_HC_LOCAL` mode; set `STRATA_QFUSE_HC_LOCAL=0` with it.
+4. **Single-file `--ple-gguf`:** duplicate trunk tensors are skipped when the PLE file is the full single-file GGUF.
 
-## Measured numbers (Unsloth `UD-IQ4_XS` + RadixArk DFlash2 Q4)
+The `v0.2.26` fork's DFlash2 `N=2048` block-input taps and zero-eviction elastic K/V are gone: upstream `0.2.29`/`0.2.30` ships both.
+
+## Measured numbers (`v0.2.26` fork, Unsloth `UD-IQ4_XS` + RadixArk DFlash2 Q4)
 
 | Hardware | Config | Code Decode | Prose Decode | Cold Prefill | Notes |
 |---|---|---:|---:|---:|---|
